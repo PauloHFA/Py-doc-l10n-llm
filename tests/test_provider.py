@@ -4,7 +4,14 @@ import unittest
 import urllib.error
 from unittest.mock import MagicMock, patch
 
-from localizador_doc.provider import api_translate, demo_translate, ollama_translate, re_replace
+from localizador_doc.provider import (
+    api_translate,
+    api_translate_detailed,
+    demo_translate,
+    ollama_translate,
+    ollama_translate_detailed,
+    re_replace,
+)
 
 
 class ProviderTests(unittest.TestCase):
@@ -127,6 +134,46 @@ class ProviderTests(unittest.TestCase):
     def test_api_translate_requires_configuration(self):
         with self.assertRaisesRegex(RuntimeError, "LOCALIZADOR_API_BASE"):
             api_translate("Hello", {})
+
+    @patch.dict(
+        os.environ,
+        {
+            "LOCALIZADOR_API_BASE": "https://api.example.com/v1",
+            "LOCALIZADOR_API_KEY": "secret-key",
+            "LOCALIZADOR_MODEL": "env-model",
+        },
+        clear=False,
+    )
+    @patch("localizador_doc.provider.urllib.request.urlopen")
+    def test_api_translate_detailed_reads_usage_tokens(self, urlopen):
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps({
+            "choices": [{"message": {"content": "Ola mundo."}}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 15, "total_tokens": 135},
+        }).encode("utf-8")
+        urlopen.return_value = response
+
+        result = api_translate_detailed("Hello world.", {})
+        self.assertEqual(result.text, "Ola mundo.")
+        self.assertEqual(result.prompt_tokens, 120)
+        self.assertEqual(result.completion_tokens, 15)
+        self.assertEqual(result.total_tokens, 135)
+
+    @patch("localizador_doc.provider.urllib.request.urlopen")
+    def test_ollama_translate_detailed_reads_eval_counts(self, urlopen):
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = json.dumps({
+            "message": {"content": "Ola mundo."},
+            "prompt_eval_count": 90,
+            "eval_count": 12,
+        }).encode("utf-8")
+        urlopen.return_value = response
+
+        result = ollama_translate_detailed("Hello world.", {})
+        self.assertEqual(result.text, "Ola mundo.")
+        self.assertEqual(result.prompt_tokens, 90)
+        self.assertEqual(result.completion_tokens, 12)
+        self.assertEqual(result.total_tokens, 102)
 
 
 if __name__ == "__main__":

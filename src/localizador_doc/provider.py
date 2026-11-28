@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 import json
 import os
 import re
@@ -9,6 +10,20 @@ import urllib.request
 PLACEHOLDER_SPLIT_RE = re.compile(r"(__LOC_\d{4}__)")
 MARKDOWN_PREFIX_RE = re.compile(r"^((?:#{1,6}\s+|>\s+|[-*+]\s+|\d+\.\s+))(.*)$", re.DOTALL)
 RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
+
+
+@dataclass
+class TranslationResult:
+    text: str
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+
+
+def estimate_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return max(1, (len(text) + 3) // 4)
 
 
 def demo_translate(text: str, glossary: dict[str, str]) -> str:
@@ -36,6 +51,39 @@ def _format_context(previous_chunk: str, next_chunk: str) -> str:
     if next_chunk:
         sections.append(f"Contexto posterior (nao traduzir):\n{next_chunk}")
     return ("\n\n".join(sections) + "\n\n") if sections else ""
+
+
+def build_translation_prompt(
+    text: str,
+    glossary: dict[str, str],
+    *,
+    title: str = "",
+    previous_chunk: str = "",
+    next_chunk: str = "",
+    provider: str = "ollama",
+) -> str:
+    terms = "\n".join(f"- {source}: {target}" for source, target in glossary.items())
+    context = _format_context(previous_chunk, next_chunk)
+    if provider == "api":
+        return (
+            "Traduza o trecho a seguir para pt-BR neutro. Responda somente com a traducao. "
+            "Preserve exatamente todos os placeholders __LOC_####__, a marcacao Markdown "
+            "e os termos em ingles especificados no glossario.\n"
+            f"Titulo da pagina: {title}\n"
+            f"Glossario:\n{terms}\n\n"
+            f"{context}"
+            f"Trecho:\n{text}"
+        )
+    return (
+        "Traduza o texto para portugues brasileiro neutro. Responda somente com "
+        "a traducao, sem explicacoes. Preserve exatamente todos os placeholders "
+        "__LOC_####__, a formatacao Markdown e o conteudo entre eles. "
+        "Respeite os termos do glossario.\n"
+        f"Titulo da pagina: {title}\n"
+        f"Glossario:\n{terms}\n\n"
+        f"{context}"
+        f"Texto:\n{text}"
+    )
 
 
 def _urlopen_with_retry(
@@ -70,14 +118,14 @@ def _urlopen_with_retry(
             raise
 
 
-def api_translate(
+def api_translate_detailed(
     text: str,
     glossary: dict[str, str],
     title: str = "",
     model: str | None = None,
     previous_chunk: str = "",
     next_chunk: str = "",
-) -> str:
+) -> TranslationResult:
     base = os.environ.get("LOCALIZADOR_API_BASE", "").rstrip("/")
     api_key = os.environ.get("LOCALIZADOR_API_KEY", "")
     resolved_model = model or os.environ.get("LOCALIZADOR_MODEL", "")
@@ -86,16 +134,13 @@ def api_translate(
             "Configure LOCALIZADOR_API_BASE, LOCALIZADOR_API_KEY e LOCALIZADOR_MODEL."
         )
 
-    terms = "\n".join(f"- {source}: {target}" for source, target in glossary.items())
-    context = _format_context(previous_chunk, next_chunk)
-    prompt = (
-        "Traduza o trecho a seguir para pt-BR neutro. Responda somente com a traducao. "
-        "Preserve exatamente todos os placeholders __LOC_####__, a marcacao Markdown "
-        "e os termos em ingles especificados no glossario.\n"
-        f"Titulo da pagina: {title}\n"
-        f"Glossario:\n{terms}\n\n"
-        f"{context}"
-        f"Trecho:\n{text}"
+    prompt = build_translation_prompt(
+        text,
+        glossary,
+        title=title,
+        previous_chunk=previous_chunk,
+        next_chunk=next_chunk,
+        provider="api",
     )
     payload = json.dumps({
         "model": resolved_model,
@@ -128,30 +173,54 @@ def api_translate(
         raise RuntimeError("Resposta invalida do provedor de IA.") from exc
     if not result:
         raise RuntimeError("O provedor de IA retornou uma traducao vazia.")
-    return result
+
+    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+    prompt_tokens = int(usage.get("prompt_tokens") or estimate_tokens(prompt))
+    completion_tokens = int(usage.get("completion_tokens") or estimate_tokens(result))
+    total_tokens = int(usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+    return TranslationResult(
+        text=result,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+    )
 
 
-def ollama_translate(
+def api_translate(
+    text: str,
+    glossary: dict[str, str],
+    title: str = "",
+    model: str | None = None,
+    previous_chunk: str = "",
+    next_chunk: str = "",
+) -> str:
+    return api_translate_detailed(
+        text,
+        glossary,
+        title=title,
+        model=model,
+        previous_chunk=previous_chunk,
+        next_chunk=next_chunk,
+    ).text
+
+
+def ollama_translate_detailed(
     text: str,
     glossary: dict[str, str],
     title: str = "",
     model: str = "gemma4:12b",
     previous_chunk: str = "",
     next_chunk: str = "",
-) -> str:
+) -> TranslationResult:
     raw_host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").strip().rstrip("/")
     host = raw_host if raw_host.startswith(("http://", "https://")) else f"http://{raw_host}"
-    terms = "\n".join(f"- {source}: {target}" for source, target in glossary.items())
-    context = _format_context(previous_chunk, next_chunk)
-    prompt = (
-        "Traduza o texto para portugues brasileiro neutro. Responda somente com "
-        "a traducao, sem explicacoes. Preserve exatamente todos os placeholders "
-        "__LOC_####__, a formatacao Markdown e o conteudo entre eles. "
-        "Respeite os termos do glossario.\n"
-        f"Titulo da pagina: {title}\n"
-        f"Glossario:\n{terms}\n\n"
-        f"{context}"
-        f"Texto:\n{text}"
+    prompt = build_translation_prompt(
+        text,
+        glossary,
+        title=title,
+        previous_chunk=previous_chunk,
+        next_chunk=next_chunk,
+        provider="ollama",
     )
     payload = json.dumps({
         "model": model,
@@ -185,4 +254,30 @@ def ollama_translate(
         raise RuntimeError("Resposta invalida do modelo Ollama local.") from exc
     if not result:
         raise RuntimeError("O modelo Ollama local retornou uma traducao vazia.")
-    return result
+
+    prompt_tokens = int(data.get("prompt_eval_count") or estimate_tokens(prompt))
+    completion_tokens = int(data.get("eval_count") or estimate_tokens(result))
+    return TranslationResult(
+        text=result,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=prompt_tokens + completion_tokens,
+    )
+
+
+def ollama_translate(
+    text: str,
+    glossary: dict[str, str],
+    title: str = "",
+    model: str = "gemma4:12b",
+    previous_chunk: str = "",
+    next_chunk: str = "",
+) -> str:
+    return ollama_translate_detailed(
+        text,
+        glossary,
+        title=title,
+        model=model,
+        previous_chunk=previous_chunk,
+        next_chunk=next_chunk,
+    ).text

@@ -1,12 +1,19 @@
+import io
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 from localizador_doc.cli import (
     check_project,
+    glossary,
     init_project,
+    main,
     review,
+    run_build,
+    status_project,
     translate_project,
 )
 from localizador_doc.storage import read_json, write_json
@@ -225,6 +232,152 @@ class CliTests(unittest.TestCase):
                 review(repo, approve=None, reject=None)
             with self.assertRaisesRegex(RuntimeError, "localizador init"):
                 check_project(repo)
+
+    @patch("localizador_doc.cli.ollama_translate")
+    def test_dry_run_estimates_without_calling_provider_or_writing_output(self, mock_ollama):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / "docs").mkdir()
+            (repo / "docs" / "guide.md").write_text("# Guide\n\nRead the documentation.\n", encoding="utf-8")
+
+            init_project(repo)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                translate_project(repo, "ollama", dry_run=True)
+
+            mock_ollama.assert_not_called()
+            self.assertFalse((repo / ".localizador" / "output" / "docs" / "guide.md").exists())
+            output = buf.getvalue()
+            self.assertIn("[DRY-RUN]", output)
+            self.assertIn("2 trecho(s)", output)
+
+    @patch("localizador_doc.cli.ollama_translate")
+    def test_daily_token_budget_stops_run_and_resumes_when_increased(self, mock_ollama):
+        mock_ollama.side_effect = lambda text, *args, **kwargs: f"PT:{text}"
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / "docs").mkdir()
+            (repo / "docs" / "guide.md").write_text(
+                "First paragraph with enough words.\n\nSecond paragraph with enough words.\n",
+                encoding="utf-8",
+            )
+
+            init_project(repo)
+            config_path = repo / ".localizador" / "config.json"
+            config = read_json(config_path, {})
+            # Allow first segment, then exceed budget before second segment.
+            config["daily_token_budget"] = 10
+            config["cost_per_1k_input_tokens"] = 0.5
+            config["cost_per_1k_output_tokens"] = 1.5
+            write_json(config_path, config)
+
+            with self.assertRaisesRegex(RuntimeError, "Limite diario de tokens excedido"):
+                translate_project(repo, "ollama")
+
+            self.assertEqual(mock_ollama.call_count, 1)
+            state_mid = read_json(repo / ".localizador" / "state.json", {})
+            self.assertIn("docs/guide.md", state_mid["in_progress"])
+            self.assertGreater(state_mid["metrics"]["total_tokens"], 0)
+            self.assertGreater(state_mid["metrics"]["estimated_cost"], 0.0)
+
+            # Raise budget and resume: only the second segment should be translated.
+            config["daily_token_budget"] = 10000
+            write_json(config_path, config)
+            mock_ollama.reset_mock()
+            translate_project(repo, "ollama")
+            self.assertEqual(mock_ollama.call_count, 1)
+            self.assertIn("Second paragraph", mock_ollama.call_args.args[0])
+
+    def test_glossary_extract_add_approve_and_enforcement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / "docs").mkdir()
+            (repo / "docs" / "a.md").write_text(
+                "# Webhook\n\nConfigure webhook and webhook retries.\n",
+                encoding="utf-8",
+            )
+            init_project(repo)
+            glossary(repo, extract=True, add_terms=["retry=nova tentativa"], min_count=2)
+
+            glossary_map = read_json(repo / ".localizador" / "glossary.json", {})
+            self.assertIn("webhook", glossary_map)
+            self.assertEqual(glossary_map["retry"], "nova tentativa")
+
+            with self.assertRaisesRegex(RuntimeError, "Glossario nao aprovado"):
+                translate_project(repo, "demo", require_approved_glossary=True)
+
+            glossary(repo, approve=True)
+            translate_project(repo, "demo", require_approved_glossary=True)
+
+    @patch("localizador_doc.cli.ollama_translate")
+    def test_review_edit_and_retranslate_update_output_and_memory(self, mock_ollama):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / "docs").mkdir()
+            (repo / "docs" / "page.md").write_text(
+                "# Title\n\nRead the documentation.\n",
+                encoding="utf-8",
+            )
+            init_project(repo)
+            mock_ollama.side_effect = ["# Titulo", "Leia o guia."]
+            translate_project(repo, "ollama")
+
+            # Strict glossary check should fail because "documentacao" is missing.
+            with self.assertRaises(SystemExit):
+                check_project(repo, strict_glossary=True)
+
+            state = read_json(repo / ".localizador" / "state.json", {})
+            body_item = next(item for item in state["pending"] if item["source"] == "Read the documentation.")
+
+            # Reject and retranslate via provider.
+            review(repo, approve=None, reject=body_item["id"])
+            mock_ollama.reset_mock()
+            mock_ollama.side_effect = ["Leia a documentacao oficial."]
+            review(repo, approve=None, reject=None, retranslate=True, provider="ollama")
+            self.assertEqual(mock_ollama.call_count, 1)
+
+            output_path = repo / ".localizador" / "output" / "docs" / "page.md"
+            self.assertIn("Leia a documentacao oficial.", output_path.read_text(encoding="utf-8"))
+            check_project(repo, strict_glossary=True)
+
+            # Manual edit updates output file and promotes to translation_memory.
+            review(
+                repo,
+                approve=None,
+                reject=None,
+                edit_id=body_item["id"],
+                edit_text="Leia a documentacao completa.",
+            )
+            self.assertIn("Leia a documentacao completa.", output_path.read_text(encoding="utf-8"))
+            memory = read_json(repo / ".localizador" / "translation_memory.json", {})
+            self.assertEqual(memory["Read the documentation."], "Leia a documentacao completa.")
+
+    def test_build_command_check_with_build_and_status_cli(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / "docs").mkdir()
+            (repo / "docs" / "guide.md").write_text("# Guide\n\nSimple text.\n", encoding="utf-8")
+            init_project(repo)
+            translate_project(repo, "demo")
+
+            config_path = repo / ".localizador" / "config.json"
+            config = read_json(config_path, {})
+            config["build_command"] = f'"{sys.executable}" -c "print(\'build ok\')"'
+            write_json(config_path, config)
+
+            self.assertEqual(main(["build", str(repo)]), 0)
+            check_project(repo, with_build=True)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                status_project(repo)
+            status_text = buf.getvalue()
+            self.assertIn("Inventario: 1 arquivo(s)", status_text)
+            self.assertIn("ultimo=OK", status_text)
+
+            # Failing build returns RuntimeError
+            with self.assertRaisesRegex(RuntimeError, "Build falhou"):
+                run_build(repo, command=f'"{sys.executable}" -c "import sys; sys.exit(2)"')
 
 
 if __name__ == "__main__":
