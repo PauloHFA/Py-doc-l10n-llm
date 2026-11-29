@@ -79,6 +79,11 @@ def extract_glossary_candidates(
     max_terms: int = 30,
 ) -> dict[str, str]:
     existing_lower = {key.lower() for key in (existing or {})}
+    multiword_patterns = [
+        re.compile(r"(?<!\w)" + re.escape(term) + r"(?!\w)", re.IGNORECASE)
+        for term in sorted((existing or {}), key=len, reverse=True)
+        if " " in term.strip()
+    ]
     counts: Counter[str] = Counter()
     display_form: dict[str, str] = {}
 
@@ -94,6 +99,8 @@ def extract_glossary_candidates(
             continue
         for seg in doc.segments:
             cleaned = PLACEHOLDER_RE.sub(" ", seg.source)
+            for pattern in multiword_patterns:
+                cleaned = pattern.sub(" ", cleaned)
             for match in WORD_RE.findall(cleaned):
                 is_acronym = bool(ACRONYM_RE.match(match))
                 if len(match) < 3 and not is_acronym:

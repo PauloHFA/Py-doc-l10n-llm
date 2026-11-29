@@ -78,8 +78,8 @@ DEFAULT_GLOSSARY = {
     "deploy": "deploy",
     "pull request": "pull request",
     "issue": "issue",
-    "repository": "repositorio",
-    "documentation": "documentacao",
+    "repository": "repositório",
+    "documentation": "documentação",
     "build": "build",
 }
 

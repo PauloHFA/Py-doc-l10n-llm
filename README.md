@@ -70,7 +70,8 @@ localizador translate .\meu-repositorio
 ```
 
 Nenhum texto do repositorio e enviado a um servico externo nesse modo. Para
-escolher outro modelo ou host, use `--model nome-do-modelo` ou `OLLAMA_HOST`.
+escolher outro modelo, host ou janela de contexto, use `--model nome-do-modelo`,
+`OLLAMA_HOST` ou `OLLAMA_NUM_CTX` (padrao `4096`).
 
 Modo demonstrativo (para testar o pipeline sem chamar IA nem gravar na memoria):
 

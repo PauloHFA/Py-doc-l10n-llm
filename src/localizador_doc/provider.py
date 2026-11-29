@@ -222,12 +222,13 @@ def ollama_translate_detailed(
         next_chunk=next_chunk,
         provider="ollama",
     )
+    num_ctx = int(os.environ.get("OLLAMA_NUM_CTX", "4096"))
     payload = json.dumps({
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "stream": False,
         "think": False,
-        "options": {"temperature": 0.1},
+        "options": {"temperature": 0.1, "num_ctx": num_ctx},
     }).encode("utf-8")
     request = urllib.request.Request(
         f"{host}/api/chat",
@@ -334,12 +335,13 @@ def chat_complete(
     if provider == "ollama":
         raw_host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").strip().rstrip("/")
         host = raw_host if raw_host.startswith(("http://", "https://")) else f"http://{raw_host}"
+        num_ctx = int(os.environ.get("OLLAMA_NUM_CTX", "4096"))
         payload = json.dumps({
             "model": model or "gemma4:12b",
             "messages": [{"role": "user", "content": prompt}],
             "stream": False,
             "think": False,
-            "options": {"temperature": temperature},
+            "options": {"temperature": temperature, "num_ctx": num_ctx},
         }).encode("utf-8")
         request = urllib.request.Request(
             f"{host}/api/chat",

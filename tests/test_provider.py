@@ -48,6 +48,7 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(request.full_url, "http://127.0.0.1:11434/api/chat")
         self.assertEqual(payload["model"], "gemma4:12b")
         self.assertFalse(payload["think"])
+        self.assertEqual(payload["options"]["num_ctx"], 4096)
         prompt = payload["messages"][0]["content"]
         self.assertIn("documentation: documentacao", prompt)
         self.assertIn("# Guide", prompt)
