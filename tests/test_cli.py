@@ -7,14 +7,17 @@ from pathlib import Path
 from unittest.mock import patch
 
 from localizador_doc.cli import (
+    audit_project,
     check_project,
     glossary,
     init_project,
     main,
+    pr_project,
     review,
     run_build,
     status_project,
     translate_project,
+    triage_project,
 )
 from localizador_doc.storage import read_json, write_json
 
@@ -185,13 +188,22 @@ class CliTests(unittest.TestCase):
             self.assertEqual(state["errors"], [])
             check_project(repo)
 
-    def test_skips_non_markdown_formats_without_corrupting_and_uses_custom_target(self):
+    def test_translates_all_supported_formats_and_uses_custom_target(self):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             (repo / "docs").mkdir()
             (repo / "i18n" / "pt-BR").mkdir(parents=True)
             (repo / "docs" / "page.md").write_text("# Page\n", encoding="utf-8")
-            (repo / "i18n" / "pt-BR" / "code.json").write_text('{"a": {"message": "Hi"}}\n', encoding="utf-8")
+            (repo / "docs" / "comp.mdx").write_text("import X from 'x';\n\n# Comp\n", encoding="utf-8")
+            (repo / "docs" / "guide.rst").write_text("Guide\n=====\n\nRun ``deploy``.\n", encoding="utf-8")
+            (repo / "i18n" / "pt-BR" / "code.json").write_text(
+                '{"home": {"message": "Hi {name}", "description": "Greeting"}}\n',
+                encoding="utf-8",
+            )
+            (repo / "i18n" / "pt-BR" / "messages.po").write_text(
+                'msgid ""\nmsgstr ""\n\nmsgid "Hello %s"\nmsgstr ""\n',
+                encoding="utf-8",
+            )
 
             init_project(repo)
             config_path = repo / ".localizador" / "config.json"
@@ -200,8 +212,27 @@ class CliTests(unittest.TestCase):
             write_json(config_path, config)
 
             translate_project(repo, "demo")
-            self.assertTrue((repo / "translated_out" / "docs" / "page.md").exists())
-            self.assertFalse((repo / "translated_out" / "i18n" / "pt-BR" / "code.json").exists())
+            out = repo / "translated_out"
+            self.assertTrue((out / "docs" / "page.md").exists())
+            self.assertTrue((out / "docs" / "comp.mdx").exists())
+            self.assertTrue((out / "docs" / "guide.rst").exists())
+            self.assertTrue((out / "i18n" / "pt-BR" / "code.json").exists())
+            self.assertTrue((out / "i18n" / "pt-BR" / "messages.po").exists())
+            check_project(repo)
+
+            # Manual review --edit also rebuilds non-Markdown formats (JSON) cleanly.
+            state = read_json(repo / ".localizador" / "state.json", {})
+            json_item = next(item for item in state["pending"] if item["file"] == "i18n/pt-BR/code.json")
+            review(
+                repo,
+                approve=None,
+                reject=None,
+                edit_id=json_item["id"],
+                edit_text="Ola __LOC_0000__",
+            )
+            updated_json = read_json(out / "i18n" / "pt-BR" / "code.json", {})
+            self.assertEqual(updated_json["home"]["message"], "Ola {name}")
+            self.assertEqual(updated_json["home"]["description"], "Greeting")
             check_project(repo)
 
     @patch("localizador_doc.cli.ollama_translate")
@@ -378,6 +409,75 @@ class CliTests(unittest.TestCase):
             # Failing build returns RuntimeError
             with self.assertRaisesRegex(RuntimeError, "Build falhou"):
                 run_build(repo, command=f'"{sys.executable}" -c "import sys; sys.exit(2)"')
+
+    @patch("localizador_doc.reviewer.chat_complete")
+    @patch("localizador_doc.cli.ollama_translate")
+    def test_audit_backtranslate_style_apply_pr_and_triage_workflow(self, mock_ollama, mock_chat):
+        from localizador_doc.provider import TranslationResult
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / "docs").mkdir()
+            (repo / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            (repo / "docs" / "intro.md").write_text("Read the documentation.\n", encoding="utf-8")
+
+            # Triage works even before init.
+            report = triage_project(repo)
+            self.assertEqual(report["license_detected"], "MIT")
+            self.assertEqual(report["recommended_first_file"], "docs/intro.md")
+
+            init_project(repo)
+            mock_ollama.return_value = "Tu podes ler a documentacao."
+            translate_project(repo, "ollama")
+
+            # Audit + backtranslate + style + apply
+            mock_chat.side_effect = [
+                TranslationResult(
+                    text=_json.dumps({
+                        "ok": False,
+                        "score": 3,
+                        "issues": ["Usa 'tu'"],
+                        "suggestion": "Voce pode ler a documentacao.",
+                    }),
+                    prompt_tokens=40,
+                    completion_tokens=20,
+                    total_tokens=60,
+                ),
+                TranslationResult(
+                    text="You can read the documentation.",
+                    prompt_tokens=20,
+                    completion_tokens=10,
+                    total_tokens=30,
+                ),
+                TranslationResult(
+                    text="Leia a documentacao.",
+                    prompt_tokens=30,
+                    completion_tokens=10,
+                    total_tokens=40,
+                ),
+            ]
+            audit_project(
+                repo,
+                provider="ollama",
+                model="reviewer:latest",
+                backtranslate=True,
+                style=True,
+                apply=True,
+            )
+
+            output_path = repo / ".localizador" / "output" / "docs" / "intro.md"
+            self.assertEqual(output_path.read_text(encoding="utf-8"), "Leia a documentacao.\n")
+            state = read_json(repo / ".localizador" / "state.json", {})
+            self.assertEqual(state["pending"][0]["audit"]["backtranslation"], "You can read the documentation.")
+
+            # Generate PR description to file via CLI
+            pr_file = repo / "PR_BODY.md"
+            self.assertEqual(main(["pr", str(repo), "--output", str(pr_file)]), 0)
+            pr_content = pr_file.read_text(encoding="utf-8")
+            self.assertIn("docs/intro.md", pr_content)
+            self.assertIn("apoio de IA", pr_content)
+            self.assertIn("1 trecho(s) auditado(s)", pr_content)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 from localizador_doc.provider import (
     api_translate,
     api_translate_detailed,
+    chat_complete,
     demo_translate,
     ollama_translate,
     ollama_translate_detailed,
@@ -174,6 +175,38 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(result.prompt_tokens, 90)
         self.assertEqual(result.completion_tokens, 12)
         self.assertEqual(result.total_tokens, 102)
+
+    @patch.dict(
+        os.environ,
+        {
+            "LOCALIZADOR_API_BASE": "https://api.example.com/v1",
+            "LOCALIZADOR_API_KEY": "secret",
+            "LOCALIZADOR_MODEL": "api-reviewer",
+        },
+        clear=False,
+    )
+    @patch("localizador_doc.provider.urllib.request.urlopen")
+    def test_chat_complete_supports_api_and_ollama(self, urlopen):
+        api_resp = MagicMock()
+        api_resp.__enter__.return_value.read.return_value = json.dumps({
+            "choices": [{"message": {"content": '{"ok": true}'}}],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 10, "total_tokens": 60},
+        }).encode("utf-8")
+        ollama_resp = MagicMock()
+        ollama_resp.__enter__.return_value.read.return_value = json.dumps({
+            "message": {"content": "Backtranslated text."},
+            "prompt_eval_count": 30,
+            "eval_count": 8,
+        }).encode("utf-8")
+        urlopen.side_effect = [api_resp, ollama_resp]
+
+        r1 = chat_complete("Audit this", provider="api")
+        self.assertEqual(r1.text, '{"ok": true}')
+        self.assertEqual(r1.total_tokens, 60)
+
+        r2 = chat_complete("Backtranslate this", provider="ollama", model="gemma4:12b")
+        self.assertEqual(r2.text, "Backtranslated text.")
+        self.assertEqual(r2.total_tokens, 38)
 
 
 if __name__ == "__main__":

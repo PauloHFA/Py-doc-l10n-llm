@@ -5,7 +5,8 @@ from pathlib import Path
 import re
 import unicodedata
 
-from .markdown import PLACEHOLDER_RE, protect, split_blocks
+from .formats import SUPPORTED_TRANSLATION_FORMATS, parse_document
+from .markdown import PLACEHOLDER_RE
 
 
 STOPWORDS = {
@@ -83,16 +84,16 @@ def extract_glossary_candidates(
 
     for relative in relative_files:
         path = repo / relative
-        if not path.exists() or path.suffix.lower() not in {".md", ".mdx"}:
+        if not path.exists() or path.suffix.lower() not in SUPPORTED_TRANSLATION_FORMATS:
             continue
         with path.open("r", encoding="utf-8", newline="") as handle:
             content = handle.read()
-        protected = protect(content)
-        blocks, _ = split_blocks(protected.text)
-        for block in blocks:
-            if not block.translatable:
-                continue
-            cleaned = PLACEHOLDER_RE.sub(" ", block.text)
+        try:
+            doc = parse_document(path.suffix, content, fallback_title=relative)
+        except Exception:
+            continue
+        for seg in doc.segments:
+            cleaned = PLACEHOLDER_RE.sub(" ", seg.source)
             for match in WORD_RE.findall(cleaned):
                 is_acronym = bool(ACRONYM_RE.match(match))
                 if len(match) < 3 and not is_acronym:

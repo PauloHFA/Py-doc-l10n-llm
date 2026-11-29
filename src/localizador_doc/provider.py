@@ -281,3 +281,90 @@ def ollama_translate(
         previous_chunk=previous_chunk,
         next_chunk=next_chunk,
     ).text
+
+
+def chat_complete(
+    prompt: str,
+    *,
+    provider: str,
+    model: str | None = None,
+    temperature: float = 0.1,
+) -> TranslationResult:
+    if provider == "api":
+        base = os.environ.get("LOCALIZADOR_API_BASE", "").rstrip("/")
+        api_key = os.environ.get("LOCALIZADOR_API_KEY", "")
+        resolved_model = model or os.environ.get("LOCALIZADOR_MODEL", "")
+        if not base or not api_key or not resolved_model:
+            raise RuntimeError(
+                "Configure LOCALIZADOR_API_BASE, LOCALIZADOR_API_KEY e LOCALIZADOR_MODEL."
+            )
+        payload = json.dumps({
+            "model": resolved_model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": temperature,
+        }).encode("utf-8")
+        request = urllib.request.Request(
+            base + "/chat/completions",
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            raw = _urlopen_with_retry(request, timeout=120)
+            data = json.loads(raw.decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"Erro HTTP {exc.code} ao consultar o provedor de IA.") from exc
+        except OSError as exc:
+            raise RuntimeError(f"Nao foi possivel acessar o provedor de IA em {base}.") from exc
+        try:
+            result = data["choices"][0]["message"]["content"].strip()
+        except (KeyError, IndexError, TypeError) as exc:
+            raise RuntimeError("Resposta invalida do provedor de IA.") from exc
+        if not result:
+            raise RuntimeError("O provedor de IA retornou uma resposta vazia.")
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        p_tok = int(usage.get("prompt_tokens") or estimate_tokens(prompt))
+        c_tok = int(usage.get("completion_tokens") or estimate_tokens(result))
+        t_tok = int(usage.get("total_tokens") or (p_tok + c_tok))
+        return TranslationResult(text=result, prompt_tokens=p_tok, completion_tokens=c_tok, total_tokens=t_tok)
+
+    if provider == "ollama":
+        raw_host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").strip().rstrip("/")
+        host = raw_host if raw_host.startswith(("http://", "https://")) else f"http://{raw_host}"
+        payload = json.dumps({
+            "model": model or "gemma4:12b",
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+            "think": False,
+            "options": {"temperature": temperature},
+        }).encode("utf-8")
+        request = urllib.request.Request(
+            f"{host}/api/chat",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            raw = _urlopen_with_retry(request, timeout=300)
+            data = json.loads(raw.decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raise RuntimeError(f"Erro HTTP {exc.code} ao consultar o Ollama local em {host}.") from exc
+        except OSError as exc:
+            raise RuntimeError(
+                f"Nao foi possivel acessar o Ollama local em {host}. "
+                "Inicie o Ollama e confirme que o modelo esta instalado com `ollama list`."
+            ) from exc
+        try:
+            result = data["message"]["content"].strip()
+        except (KeyError, TypeError) as exc:
+            raise RuntimeError("Resposta invalida do modelo Ollama local.") from exc
+        if not result:
+            raise RuntimeError("O modelo Ollama local retornou uma resposta vazia.")
+        p_tok = int(data.get("prompt_eval_count") or estimate_tokens(prompt))
+        c_tok = int(data.get("eval_count") or estimate_tokens(result))
+        return TranslationResult(text=result, prompt_tokens=p_tok, completion_tokens=c_tok, total_tokens=p_tok + c_tok)
+
+    raise RuntimeError(f"Provedor nao suportado para chat_complete: {provider}")

@@ -1,9 +1,17 @@
 # Py-doc-l10n-llm — Localizador de Documentacao Tecnica
 
-Pipeline de linha de comando em Python (sem dependencias externas) para traduzir
-documentacao tecnica do ingles para pt-BR com revisao humana, glossario,
-memoria de traducao, controle de orcamento de tokens e protecao automatica de
-estrutura Markdown.
+Pipeline de linha de comando em Python 3.10+ (sem dependencias externas) para
+localizar documentacao tecnica open source do ingles para pt-BR com revisao
+humana, glossario, memoria de traducao, revisao em camadas por IA, controle de
+orcamento de tokens e protecao automatica de estrutura.
+
+## Formatos suportados
+
+- **Markdown (`.md`)** — front matter, blocos de codigo, inline code, links, ancoras e tags HTML
+- **MDX (`.mdx`)** — tudo do Markdown + `import`/`export`, comentarios `{/* ... */}` e expressoes JSX
+- **JSON do Docusaurus / i18n (`.json`)** — traduz apenas `"message"` (preserva `"description"`, chaves e placeholders `{var}`/`%s`)
+- **Gettext PO (`.po`)** — preserva cabecalhos, comentarios, `msgctxt`, escapes e especificadores `%s`/`%(nome)s`
+- **reStructuredText (`.rst`)** — protege `.. code-block::`, diretivas, `:roles:`, literais e ajusta automaticamente o comprimento dos sublinhados de titulos
 
 ## Instalacao
 
@@ -14,6 +22,9 @@ python -m pip install -e .
 ## Fluxo de uso
 
 ```powershell
+# 0. Triagem do repositorio (i18n, licenca, politica de IA e sugestao de 1o PR)
+localizador triage .\meu-repositorio
+
 # 1. Inicializar projeto e inventariar documentacao
 localizador init .\meu-repositorio
 
@@ -28,24 +39,29 @@ localizador translate .\meu-repositorio --dry-run
 # 4. Traduzir (todo o inventario ou arquivos especificos)
 localizador translate .\meu-repositorio --file docs/guide.md
 
-# 5. Revisar trechos pendentes (aprovar, rejeitar, editar ou retraduzir)
+# 5. Revisao em camadas por IA (auditoria, retraducao e estilo pt-BR)
+localizador audit .\meu-repositorio --backtranslate --style
+localizador audit .\meu-repositorio --model outro-modelo --style --apply
+
+# 6. Revisao humana (aprovar, rejeitar, editar ou retraduzir)
 localizador review .\meu-repositorio --status pending
 localizador review .\meu-repositorio --approve <ID>
 localizador review .\meu-repositorio --edit <ID> --text "Texto revisado em pt-BR."
 localizador review .\meu-repositorio --reject <ID>
 localizador review .\meu-repositorio --retranslate --provider ollama
 
-# 6. Validar integridade, glossario e build do projeto
+# 7. Validar integridade, glossario e build do projeto
 localizador check .\meu-repositorio --strict-glossary --build
 localizador build .\meu-repositorio
 
-# 7. Consultar painel de status, metricas e consumo diario
+# 8. Consultar status e gerar descricao pronta de Pull Request
 localizador status .\meu-repositorio
+localizador pr .\meu-repositorio --output PR_DESCRIPTION.md
 ```
 
 ## Provedores
 
-Por padrao, a traducao usa o **Ollama local** com o modelo `gemma4:12b`:
+Por padrao, a traducao e a auditoria usam o **Ollama local** com `gemma4:12b`:
 
 ```powershell
 ollama pull gemma4:12b
@@ -54,11 +70,9 @@ localizador translate .\meu-repositorio
 ```
 
 Nenhum texto do repositorio e enviado a um servico externo nesse modo. Para
-escolher outro modelo ou host, use `--model nome-do-modelo` ou a variavel
-`OLLAMA_HOST`.
+escolher outro modelo ou host, use `--model nome-do-modelo` ou `OLLAMA_HOST`.
 
-Modo demonstrativo (apenas para validar o pipeline sem chamar IA nem gravar na
-memoria de traducao):
+Modo demonstrativo (para testar o pipeline sem chamar IA nem gravar na memoria):
 
 ```powershell
 localizador translate .\meu-repositorio --provider demo
@@ -75,12 +89,12 @@ localizador translate .\meu-repositorio --provider api
 
 ## Configuracao e estado
 
-Os arquivos ficam em `.localizador/` (os arquivos originais nunca sao alterados):
+Os arquivos ficam em `.localizador/` (os originais nunca sao alterados):
 
-- `.localizador/config.json` — pasta de saida (`target`), `ignored_dirs`, `build_command`, `daily_token_budget`, `cost_per_1k_input_tokens`, `cost_per_1k_output_tokens` e `require_approved_glossary`.
+- `.localizador/config.json` — `target`, `ignored_dirs`, `build_command`, `daily_token_budget`, `cost_per_1k_input_tokens`, `cost_per_1k_output_tokens` e `require_approved_glossary`.
 - `.localizador/glossary.json` — glossario editavel do projeto.
 - `.localizador/translation_memory.json` — memoria contendo apenas traducoes aprovadas.
-- `.localizador/state.json` — progresso incremental (retomada apos falhas), pendencias de revisao, erros estruturados e consumo diario de tokens.
+- `.localizador/state.json` — retomada incremental, pendencias, resultados de auditoria, erros estruturados e consumo diario de tokens.
 - `.localizador/output/` — documentacao traduzida.
 
 ## Testes

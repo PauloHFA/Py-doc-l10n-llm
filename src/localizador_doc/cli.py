@@ -6,21 +6,21 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .formats import (
+    SUPPORTED_TRANSLATION_FORMATS,
+    parse_document,
+    validate_document,
+)
 from .glossary import (
     check_glossary_adherence,
     extract_glossary_candidates,
     glossary_hash,
 )
-from .markdown import (
-    ProtectedText,
-    TextBlock,
-    deterministic_check,
-    extract_title,
-    find_placeholder_issues,
-    join_blocks,
-    protect,
-    restore,
-    split_blocks,
+from .markdown import find_placeholder_issues
+from .pr import (
+    format_triage_report,
+    generate_pr_description,
+    triage_repository,
 )
 from .provider import (
     TranslationResult,
@@ -31,6 +31,11 @@ from .provider import (
     estimate_tokens,
     ollama_translate as _real_ollama_translate,
     ollama_translate_detailed,
+)
+from .reviewer import (
+    audit_segment,
+    backtranslate_segment,
+    polish_style_segment,
 )
 from .storage import read_json, write_json
 
@@ -45,8 +50,6 @@ SUPPORTED = {
     ".po": "Gettext PO",
     ".json": "JSON",
 }
-
-TRANSLATABLE_EXTENSIONS = {".md", ".mdx"}
 
 DEFAULT_IGNORED_DIRS = {
     ".localizador",
@@ -442,6 +445,14 @@ def _normalize_relpath(repo: Path, value: str) -> str:
         raise RuntimeError(f"Arquivo fora do repositorio: {value}") from exc
 
 
+def _item_segment_key(item: dict) -> str | None:
+    if item.get("segment_key") is not None:
+        return str(item["segment_key"])
+    if item.get("segment_index") is not None:
+        return str(item["segment_index"])
+    return None
+
+
 def _rebuild_output_file(
     repo: Path,
     output_root: Path,
@@ -452,41 +463,36 @@ def _rebuild_output_file(
     if not source_path.exists():
         raise RuntimeError(f"Arquivo de origem ausente: {relative}")
     source = _read_text_exact(source_path)
-    protected = protect(source)
-    blocks, separators = split_blocks(protected.text)
-    by_index = {
-        int(item["segment_index"]): item
+    doc = parse_document(source_path.suffix, source, fallback_title=relative)
+    by_key = {
+        key: item
         for item in file_pending
-        if item.get("segment_index") is not None
+        if (key := _item_segment_key(item)) is not None
     }
 
-    rebuilt_blocks: list[TextBlock] = list(blocks)
+    translations: dict[str, str] = {}
     file_errors: list[dict] = []
-    for idx, block in enumerate(blocks):
-        item = by_index.get(idx)
+    for seg in doc.segments:
+        item = by_key.get(seg.key)
         if not item:
             continue
         target_text = item["target"]
-        for issue in find_placeholder_issues(block.text, target_text):
+        translations[seg.key] = target_text
+        for issue in find_placeholder_issues(seg.source, target_text):
             file_errors.append({
                 "file": relative,
-                "segment_index": idx,
+                "segment_index": seg.segment_index,
+                "segment_key": seg.key,
                 "segment_id": item["id"],
                 "message": issue,
             })
-        rebuilt_blocks[idx] = TextBlock(
-            prefix=block.prefix,
-            text=target_text,
-            suffix=block.suffix,
-            translatable=True,
-        )
 
-    translated = join_blocks(rebuilt_blocks, separators)
-    restored = restore(ProtectedText(translated, protected.placeholders))
-    for error in deterministic_check(source, restored):
+    restored = doc.render(translations)
+    for error in validate_document(source_path.suffix, source, restored):
         file_errors.append({
             "file": relative,
             "segment_index": None,
+            "segment_key": None,
             "segment_id": None,
             "message": error,
         })
@@ -514,7 +520,7 @@ def _run_dry_run(
         source_path = repo / relative
         if not source_path.exists():
             continue
-        if source_path.suffix.lower() not in TRANSLATABLE_EXTENSIONS:
+        if source_path.suffix.lower() not in SUPPORTED_TRANSLATION_FORMATS:
             continue
         source = _read_text_exact(source_path)
         source_hash = sha256(source)
@@ -524,36 +530,29 @@ def _run_dry_run(
         ):
             continue
 
-        protected = protect(source)
-        blocks, _ = split_blocks(protected.text)
-        page_title = extract_title(source, fallback=relative)
-        translatable_indices = [idx for idx, block in enumerate(blocks) if block.translatable]
+        doc = parse_document(source_path.suffix, source, fallback_title=relative)
         files_to_process += 1
 
-        for pos, block_idx in enumerate(translatable_indices):
-            chunk = blocks[block_idx].text
+        for pos, seg in enumerate(doc.segments):
             total_segments += 1
-            if provider != "demo" and chunk in memory:
+            if provider != "demo" and seg.source in memory:
                 memory_hits += 1
                 continue
             provider_calls += 1
             if provider != "demo":
-                prev_chunk = blocks[translatable_indices[pos - 1]].text if pos > 0 else ""
-                next_chunk = (
-                    blocks[translatable_indices[pos + 1]].text
-                    if pos + 1 < len(translatable_indices)
-                    else ""
-                )
+                prev_chunk = doc.segments[pos - 1].source if pos > 0 else ""
+                next_chunk = doc.segments[pos + 1].source if pos + 1 < len(doc.segments) else ""
+                seg_title = f"{doc.title} ({seg.context_hint})" if seg.context_hint else doc.title
                 prompt = build_translation_prompt(
-                    chunk,
+                    seg.source,
                     glossary_map,
-                    title=page_title,
+                    title=seg_title,
                     previous_chunk=prev_chunk,
                     next_chunk=next_chunk,
                     provider=provider,
                 )
                 est_prompt_tokens += estimate_tokens(prompt)
-                est_completion_tokens += max(1, int(estimate_tokens(chunk) * 1.15))
+                est_completion_tokens += max(1, int(estimate_tokens(seg.source) * 1.15))
 
     est_total = est_prompt_tokens + est_completion_tokens
     est_cost = _estimate_cost(est_prompt_tokens, est_completion_tokens, config)
@@ -635,8 +634,8 @@ def translate_project(
         if not source_path.exists():
             continue
         suffix = source_path.suffix.lower()
-        if suffix not in TRANSLATABLE_EXTENSIONS:
-            print(f"AVISO {relative}: formato {suffix} ainda nao suportado para traducao; pulando.")
+        if suffix not in SUPPORTED_TRANSLATION_FORMATS:
+            print(f"AVISO {relative}: formato {suffix} nao suportado para traducao; pulando.")
             continue
 
         source = _read_text_exact(source_path)
@@ -647,10 +646,7 @@ def translate_project(
         ):
             continue
 
-        protected = protect(source)
-        blocks, separators = split_blocks(protected.text)
-        page_title = extract_title(source, fallback=relative)
-        translatable_indices = [idx for idx, block in enumerate(blocks) if block.translatable]
+        doc = parse_document(suffix, source, fallback_title=relative)
 
         checkpoint = state["in_progress"].get(relative)
         if (
@@ -668,25 +664,20 @@ def translate_project(
                 "chunks": saved_chunks,
             }
 
-        translated_blocks: list[TextBlock] = list(blocks)
+        translated_by_key: dict[str, str] = {}
         file_pending: list[dict] = []
         file_errors: list[dict] = []
 
-        for pos, block_idx in enumerate(translatable_indices):
-            block = blocks[block_idx]
-            chunk = block.text
-            seg_id = sha256(f"{relative}:{block_idx}:{chunk}")[:12]
-            prev_chunk = blocks[translatable_indices[pos - 1]].text if pos > 0 else ""
-            next_chunk = (
-                blocks[translatable_indices[pos + 1]].text
-                if pos + 1 < len(translatable_indices)
-                else ""
-            )
+        for pos, seg in enumerate(doc.segments):
+            chunk = seg.source
+            seg_id = sha256(f"{relative}:{seg.key}:{chunk}")[:12]
+            prev_chunk = doc.segments[pos - 1].source if pos > 0 else ""
+            next_chunk = doc.segments[pos + 1].source if pos + 1 < len(doc.segments) else ""
+            seg_title = f"{doc.title} ({seg.context_hint})" if seg.context_hint else doc.title
 
-            key = str(block_idx)
             from_memory = False
-            if key in saved_chunks:
-                result = saved_chunks[key]
+            if seg.key in saved_chunks:
+                result = saved_chunks[seg.key]
             elif provider != "demo" and chunk in memory:
                 result = memory[chunk]
                 from_memory = True
@@ -698,7 +689,7 @@ def translate_project(
                     provider,
                     chunk,
                     glossary_map,
-                    title=page_title,
+                    title=seg_title,
                     model=model,
                     previous_chunk=prev_chunk,
                     next_chunk=next_chunk,
@@ -708,7 +699,7 @@ def translate_project(
                     _record_usage(state, translated_result, config)
                     run_tokens += translated_result.total_tokens
 
-            saved_chunks[key] = result
+            saved_chunks[seg.key] = result
             state["in_progress"][relative]["chunks"] = saved_chunks
             if provider != "demo" and not from_memory:
                 write_json(metadata / "state.json", state)
@@ -716,7 +707,8 @@ def translate_project(
             for issue in find_placeholder_issues(chunk, result):
                 file_errors.append({
                     "file": relative,
-                    "segment_index": block_idx,
+                    "segment_index": seg.segment_index,
+                    "segment_key": seg.key,
                     "segment_id": seg_id,
                     "message": issue,
                 })
@@ -724,16 +716,12 @@ def translate_project(
             seg_warnings = check_glossary_adherence(chunk, result, glossary_map)
             glossary_warning_count += len(seg_warnings)
 
-            translated_blocks[block_idx] = TextBlock(
-                prefix=block.prefix,
-                text=result,
-                suffix=block.suffix,
-                translatable=True,
-            )
+            translated_by_key[seg.key] = result
             file_pending.append({
                 "id": seg_id,
                 "file": relative,
-                "segment_index": block_idx,
+                "segment_index": seg.segment_index,
+                "segment_key": seg.key,
                 "source": chunk,
                 "target": result,
                 "status": "approved" if from_memory else "pending",
@@ -742,12 +730,12 @@ def translate_project(
             })
             translated_segments += 1
 
-        translated = join_blocks(translated_blocks, separators)
-        restored = restore(ProtectedText(translated, protected.placeholders))
-        for error in deterministic_check(source, restored):
+        restored = doc.render(translated_by_key)
+        for error in validate_document(suffix, source, restored):
             file_errors.append({
                 "file": relative,
                 "segment_index": None,
+                "segment_key": None,
                 "segment_id": None,
                 "message": error,
             })
@@ -873,11 +861,12 @@ def review(
         for item in rejected_items:
             relative = item["file"]
             source_path = repo / relative
-            page_title = extract_title(_read_text_exact(source_path), fallback=relative) if source_path.exists() else relative
-            file_items = sorted(
-                [p for p in pending if p.get("file") == relative],
-                key=lambda p: p.get("segment_index") or 0,
+            page_title = (
+                parse_document(source_path.suffix, _read_text_exact(source_path), fallback_title=relative).title
+                if source_path.exists() and source_path.suffix.lower() in SUPPORTED_TRANSLATION_FORMATS
+                else relative
             )
+            file_items = [p for p in pending if p.get("file") == relative]
             idx_in_file = next(i for i, p in enumerate(file_items) if p["id"] == item["id"])
             prev_chunk = file_items[idx_in_file - 1]["source"] if idx_in_file > 0 else ""
             next_chunk = (
@@ -935,6 +924,139 @@ def review(
         print(f"  PT-BR: {item['target'][:120]}")
         for warning in item.get("glossary_warnings", []):
             print(f"  AVISO GLOSSARIO: {warning}")
+        if "audit" in item:
+            audit_info = item["audit"]
+            print(f"  AUDITORIA: ok={audit_info.get('ok')} score={audit_info.get('score')}/5")
+            for issue in audit_info.get("issues", []):
+                print(f"    - {issue}")
+            if audit_info.get("backtranslation"):
+                print(f"    BACK-EN: {audit_info['backtranslation'][:120]}")
+
+
+def audit_project(
+    repo: Path,
+    *,
+    provider: str = "ollama",
+    model: str | None = None,
+    files: list[str] | None = None,
+    status_filter: str = "pending",
+    backtranslate: bool = False,
+    style: bool = False,
+    apply: bool = False,
+) -> None:
+    if provider not in {"ollama", "api", "demo"}:
+        raise RuntimeError("Provedor invalido. Use ollama, api ou demo.")
+
+    repo, metadata = project_root(repo)
+    _require_initialized(metadata)
+    config = load_config(repo, metadata)
+    output_root = resolve_target_dir(repo, metadata, config)
+    glossary_map = read_json(metadata / "glossary.json", {})
+    state = load_state(metadata)
+    pending = state.get("pending", [])
+
+    file_set = {_normalize_relpath(repo, item) for item in files} if files else None
+    selected = [
+        item
+        for item in pending
+        if (status_filter == "all" or item.get("status") == status_filter)
+        and (file_set is None or item.get("file") in file_set)
+    ]
+    if not selected:
+        print("Nenhum trecho encontrado para auditoria.")
+        return
+
+    ok_count = 0
+    applied_count = 0
+    affected_files: set[str] = set()
+
+    for item in selected:
+        if provider != "demo":
+            _check_daily_budget(state, config, metadata)
+
+        result = audit_segment(
+            item["source"],
+            item["target"],
+            glossary_map,
+            provider=provider,
+            model=model,
+        )
+        if provider != "demo":
+            _record_usage(state, result.usage, config)
+
+        if backtranslate:
+            if provider != "demo":
+                _check_daily_budget(state, config, metadata)
+            bt = backtranslate_segment(item["target"], provider=provider, model=model)
+            result.backtranslation = bt.text
+            if provider != "demo":
+                _record_usage(state, bt, config)
+
+        style_suggestion: str | None = None
+        if style:
+            if provider != "demo":
+                _check_daily_budget(state, config, metadata)
+            polished = polish_style_segment(
+                item["source"],
+                item["target"],
+                glossary_map,
+                provider=provider,
+                model=model,
+            )
+            if provider != "demo":
+                _record_usage(state, polished, config)
+            if (
+                polished.text
+                and polished.text != item["target"]
+                and not find_placeholder_issues(item["source"], polished.text)
+            ):
+                style_suggestion = polished.text
+
+        chosen_suggestion = style_suggestion or result.suggestion
+        if apply and chosen_suggestion and chosen_suggestion != item["target"]:
+            item["target"] = chosen_suggestion
+            item["glossary_warnings"] = check_glossary_adherence(
+                item["source"], chosen_suggestion, glossary_map
+            )
+            affected_files.add(item["file"])
+            applied_count += 1
+
+        item["audit"] = {
+            "ok": result.ok,
+            "score": result.score,
+            "issues": result.issues,
+            "suggestion": chosen_suggestion,
+            "backtranslation": result.backtranslation,
+            "provider": provider,
+            "model": model,
+        }
+        if result.ok:
+            ok_count += 1
+
+        status_tag = "OK" if result.ok else "ATENCAO"
+        print(f"{item['id']} [{status_tag} {result.score}/5] {item['file']}")
+        for issue in result.issues:
+            print(f"  - {issue}")
+        if result.backtranslation:
+            print(f"  BACK-EN: {result.backtranslation[:120]}")
+        if chosen_suggestion:
+            print(f"  SUGESTAO: {chosen_suggestion[:120]}")
+
+    for relative in sorted(affected_files):
+        file_items = [item for item in pending if item.get("file") == relative]
+        file_errors = _rebuild_output_file(repo, output_root, relative, file_items)
+        state["errors"] = [err for err in state["errors"] if err.get("file") != relative]
+        state["errors"].extend(file_errors)
+
+    state["metrics"]["review_errors"] = len(state["errors"])
+    state["metrics"]["glossary_warnings"] = sum(
+        len(item.get("glossary_warnings", [])) for item in pending
+    )
+    write_json(metadata / "state.json", state)
+    print(
+        f"Auditoria concluida: {ok_count}/{len(selected)} trecho(s) OK, "
+        f"{applied_count} sugestao(oes) aplicada(s)."
+    )
 
 
 def run_build(repo: Path, command: str | None = None) -> None:
@@ -996,7 +1118,7 @@ def check_project(
         target = _read_text_exact(target_path)
         if sha256(source) != source_hash:
             print(f"AVISO {relative}: origem mudou desde a ultima traducao")
-        file_errors = deterministic_check(source, target)
+        file_errors = validate_document(source_path.suffix, source, target)
         for error in file_errors:
             print(f"FALHA {relative}: {error}")
             errors += 1
@@ -1088,6 +1210,41 @@ def status_project(repo: Path) -> None:
         print("Build: nao configurado")
 
 
+def pr_project(
+    repo: Path,
+    *,
+    files: list[str] | None = None,
+    output: Path | None = None,
+) -> str:
+    repo, metadata = project_root(repo)
+    _require_initialized(metadata)
+    glossary_map = read_json(metadata / "glossary.json", {})
+    state = load_state(metadata)
+    normalized = [_normalize_relpath(repo, item) for item in files] if files else None
+    markdown = generate_pr_description(repo, state, glossary_map, files=normalized)
+    if output is not None:
+        _write_text_exact(output, markdown)
+        print(f"Descricao de PR gravada em {output}")
+    else:
+        print(markdown, end="")
+    return markdown
+
+
+def triage_project(repo: Path) -> dict:
+    repo, metadata = project_root(repo)
+    if not repo.exists() or not repo.is_dir():
+        raise RuntimeError(f"Repositorio nao encontrado: {repo}")
+    inventory_path = metadata / "inventory.json"
+    inventory = (
+        read_json(inventory_path, {})
+        if inventory_path.exists()
+        else collect_inventory(repo)
+    )
+    report = triage_repository(repo, inventory)
+    print(format_triage_report(report))
+    return report
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="localizador",
@@ -1098,6 +1255,9 @@ def build_parser() -> argparse.ArgumentParser:
     init = sub.add_parser("init")
     init.add_argument("repo", type=Path)
     init.add_argument("--force", action="store_true", help="Sobrescreve configuracao e estado existentes.")
+
+    triage = sub.add_parser("triage")
+    triage.add_argument("repo", type=Path)
 
     glossary_parser = sub.add_parser("glossary")
     glossary_parser.add_argument("repo", type=Path)
@@ -1118,6 +1278,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Bloqueia a traducao se o glossario ainda nao estiver aprovado.",
     )
+
+    audit = sub.add_parser("audit")
+    audit.add_argument("repo", type=Path)
+    audit.add_argument("--provider", choices=["ollama", "api", "demo"], default="ollama")
+    audit.add_argument("--model", default=None, help="Modelo revisor (pode ser diferente do tradutor).")
+    audit.add_argument("--file", dest="files", action="append", help="Audita apenas os arquivos indicados.")
+    audit.add_argument("--status", choices=["pending", "approved", "rejected", "all"], default="pending")
+    audit.add_argument("--backtranslate", action="store_true", help="Executa retraducao para ingles nos trechos selecionados.")
+    audit.add_argument("--style", action="store_true", help="Executa passada de estilo pt-BR.")
+    audit.add_argument("--apply", action="store_true", help="Aplica sugestoes validadas nos arquivos de saida.")
 
     review_parser = sub.add_parser("review")
     review_parser.add_argument("repo", type=Path)
@@ -1146,6 +1316,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comando de build opcional (sobrescreve config.json).",
     )
 
+    pr_parser = sub.add_parser("pr")
+    pr_parser.add_argument("repo", type=Path)
+    pr_parser.add_argument("--file", dest="files", action="append", help="Inclui apenas os arquivos indicados no PR.")
+    pr_parser.add_argument("--output", type=Path, default=None, help="Salva a descricao do PR em arquivo Markdown.")
+
     status_parser = sub.add_parser("status")
     status_parser.add_argument("repo", type=Path)
     return parser
@@ -1157,6 +1332,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == "init":
             init_project(args.repo, force=args.force)
+        elif args.command == "triage":
+            triage_project(args.repo)
         elif args.command == "glossary":
             glossary(
                 args.repo,
@@ -1174,6 +1351,17 @@ def main(argv: list[str] | None = None) -> int:
                 files=args.files,
                 dry_run=args.dry_run,
                 require_approved_glossary=args.require_approved_glossary,
+            )
+        elif args.command == "audit":
+            audit_project(
+                args.repo,
+                provider=args.provider,
+                model=args.model,
+                files=args.files,
+                status_filter=args.status,
+                backtranslate=args.backtranslate,
+                style=args.style,
+                apply=args.apply,
             )
         elif args.command == "review":
             review(
@@ -1196,6 +1384,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.command == "build":
             run_build(args.repo, command=args.build_command)
+        elif args.command == "pr":
+            pr_project(args.repo, files=args.files, output=args.output)
         elif args.command == "status":
             status_project(args.repo)
         return 0
