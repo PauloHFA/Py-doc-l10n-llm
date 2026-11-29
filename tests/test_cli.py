@@ -9,6 +9,7 @@ from unittest.mock import patch
 from localizador_doc.cli import (
     audit_project,
     check_project,
+    export_project,
     glossary,
     init_project,
     main,
@@ -478,6 +479,63 @@ class CliTests(unittest.TestCase):
             self.assertIn("docs/intro.md", pr_content)
             self.assertIn("apoio de IA", pr_content)
             self.assertIn("1 trecho(s) auditado(s)", pr_content)
+
+    @patch("localizador_doc.cli.ollama_translate")
+    def test_glossary_learn_and_export_approved_only_workflow(self, mock_ollama):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / "docs").mkdir()
+            (repo / "i18n" / "pt-BR" / "docs").mkdir(parents=True)
+            (repo / "docs" / "existing.md").write_text(
+                "# Webhook\n\nConfigure your webhook.\n\nMonitor the webhook.\n",
+                encoding="utf-8",
+            )
+            (repo / "i18n" / "pt-BR" / "docs" / "existing.md").write_text(
+                "# Webhook\n\nConfigure seu webhook.\n\nMonitore o webhook.\n",
+                encoding="utf-8",
+            )
+            (repo / "docs" / "new.md").write_text(
+                "# New Page\n\nConfigure your webhook.\n",
+                encoding="utf-8",
+            )
+
+            init_project(repo)
+            glossary(repo, learn=True)
+            glossary_map = read_json(repo / ".localizador" / "glossary.json", {})
+            memory = read_json(repo / ".localizador" / "translation_memory.json", {})
+            self.assertIn("webhook", glossary_map)
+            self.assertEqual(memory["Configure your webhook."], "Configure seu webhook.")
+
+            # Translating docs/new.md should reuse the learned translation for "Configure your webhook."!
+            mock_ollama.return_value = "# Nova Pagina"
+            translate_project(repo, "ollama", files=["docs/new.md"])
+            self.assertEqual(mock_ollama.call_count, 1)
+
+            # Export refuses repo root directly
+            with self.assertRaisesRegex(RuntimeError, "raiz do repositorio"):
+                export_project(repo, repo)
+
+            # Export skips unapproved files by default
+            dest = repo / "i18n" / "pt-BR-out"
+            res_pending = export_project(repo, dest, files=["docs/new.md"])
+            self.assertEqual(res_pending["exported"], [])
+            self.assertEqual(len(res_pending["skipped"]), 1)
+
+            # Dry-run with --include-pending does not write
+            res_dry = export_project(repo, dest, files=["docs/new.md"], include_pending=True, dry_run=True)
+            self.assertEqual(res_dry["exported"], ["docs/new.md"])
+            self.assertFalse((dest / "docs" / "new.md").exists())
+
+            # Approve remaining pending segment -> export succeeds via CLI
+            state = read_json(repo / ".localizador" / "state.json", {})
+            pending_id = next(
+                item["id"] for item in state["pending"] if item["file"] == "docs/new.md" and item["status"] == "pending"
+            )
+            review(repo, approve=pending_id, reject=None)
+            self.assertEqual(main(["export", str(repo), "--dest", str(dest), "--file", "docs/new.md"]), 0)
+            exported_text = (dest / "docs" / "new.md").read_text(encoding="utf-8")
+            self.assertIn("# Nova Pagina", exported_text)
+            self.assertIn("Configure seu webhook.", exported_text)
 
 
 if __name__ == "__main__":

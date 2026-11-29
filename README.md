@@ -28,8 +28,9 @@ localizador triage .\meu-repositorio
 # 1. Inicializar projeto e inventariar documentacao
 localizador init .\meu-repositorio
 
-# 2. Extrair termos recorrentes, ajustar e aprovar o glossario
+# 2. Extrair termos recorrentes, aprender de traducoes pt-BR existentes e aprovar glossario
 localizador glossary .\meu-repositorio --extract
+localizador glossary .\meu-repositorio --learn
 localizador glossary .\meu-repositorio --add "webhook=webhook"
 localizador glossary .\meu-repositorio --approve
 
@@ -54,7 +55,9 @@ localizador review .\meu-repositorio --retranslate --provider ollama
 localizador check .\meu-repositorio --strict-glossary --build
 localizador build .\meu-repositorio
 
-# 8. Consultar status e gerar descricao pronta de Pull Request
+# 8. Exportar arquivos aprovados para a pasta i18n alvo, consultar status e gerar PR
+localizador export .\meu-repositorio --dest i18n/pt-BR --dry-run
+localizador export .\meu-repositorio --dest i18n/pt-BR --file docs/guide.md
 localizador status .\meu-repositorio
 localizador pr .\meu-repositorio --output PR_DESCRIPTION.md
 ```

@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -5,7 +6,9 @@ from pathlib import Path
 from localizador_doc.glossary import (
     check_glossary_adherence,
     extract_glossary_candidates,
+    find_ptbr_dir,
     glossary_hash,
+    learn_from_ptbr,
 )
 
 
@@ -90,6 +93,53 @@ class GlossaryTests(unittest.TestCase):
             )
             self.assertNotIn("pull", candidates)
             self.assertNotIn("request", candidates)
+
+    def test_learn_from_ptbr_extracts_memory_kept_terms_and_pronoun_style(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            (repo / "docs").mkdir()
+            (repo / "i18n" / "pt-BR" / "docs").mkdir(parents=True)
+            (repo / "i18n" / "en").mkdir(parents=True)
+
+            (repo / "docs" / "guide.md").write_text(
+                "# Webhook Guide\n\nYou configure your webhook endpoint here.\n\nRestart the webhook service.\n",
+                encoding="utf-8",
+            )
+            (repo / "i18n" / "pt-BR" / "docs" / "guide.md").write_text(
+                "# Guia de Webhook\n\nVocê configura seu webhook endpoint aqui.\n\nReinicie o serviço de webhook.\n",
+                encoding="utf-8",
+            )
+            (repo / "i18n" / "en" / "code.json").write_text(
+                json.dumps({"nav.home": {"message": "Welcome {user}", "description": "Nav"}}),
+                encoding="utf-8",
+            )
+            (repo / "i18n" / "pt-BR" / "code.json").write_text(
+                json.dumps({"nav.home": {"message": "Bem-vindo {user}", "description": "Nav"}}),
+                encoding="utf-8",
+            )
+
+            detected = find_ptbr_dir(repo)
+            self.assertEqual(detected, (repo / "i18n" / "pt-BR").resolve())
+
+            learned = learn_from_ptbr(
+                repo,
+                detected,
+                ["docs/guide.md", "i18n/en/code.json"],
+                existing_glossary={},
+                existing_memory={},
+                min_kept_count=2,
+            )
+            self.assertEqual(learned["paired_files"], 2)
+            self.assertEqual(learned["pronoun_preference"], "voce")
+            self.assertIn("webhook", learned["learned_glossary"])
+            self.assertEqual(
+                learned["learned_memory"]["# Webhook Guide"],
+                "# Guia de Webhook",
+            )
+            self.assertEqual(
+                learned["learned_memory"]["Welcome __LOC_0000__"],
+                "Bem-vindo __LOC_0000__",
+            )
 
     def test_glossary_hash_is_order_independent(self):
         self.assertEqual(

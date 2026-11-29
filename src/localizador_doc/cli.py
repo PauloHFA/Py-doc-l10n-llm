@@ -14,7 +14,9 @@ from .formats import (
 from .glossary import (
     check_glossary_adherence,
     extract_glossary_candidates,
+    find_ptbr_dir,
     glossary_hash,
+    learn_from_ptbr,
 )
 from .markdown import find_placeholder_issues
 from .pr import (
@@ -364,6 +366,8 @@ def glossary(
     add_terms: list[str] | None = None,
     min_count: int = 2,
     max_terms: int = 30,
+    learn: bool = False,
+    learn_from: Path | None = None,
 ) -> None:
     repo, metadata = project_root(repo)
     path = metadata / "glossary.json"
@@ -380,10 +384,11 @@ def glossary(
                 raise RuntimeError(f"Termo vazio em --add: '{entry}'.")
             glossary_map[src] = dst
 
+    inventory = read_json(metadata / "inventory.json", {})
+    all_files = sum(inventory.values(), []) if inventory else sum(collect_inventory(repo).values(), [])
+
     added_count = 0
     if extract:
-        inventory = read_json(metadata / "inventory.json", {})
-        all_files = sum(inventory.values(), []) if inventory else sum(collect_inventory(repo).values(), [])
         candidates = extract_glossary_candidates(
             repo,
             all_files,
@@ -396,9 +401,54 @@ def glossary(
                 glossary_map[term] = target
                 added_count += 1
 
+    state = load_state(metadata)
+    learned_summary: dict | None = None
+    if learn or learn_from is not None:
+        ptbr_dir = (
+            (learn_from if learn_from.is_absolute() else (repo / learn_from))
+            if learn_from is not None
+            else find_ptbr_dir(repo)
+        )
+        if ptbr_dir is None:
+            raise RuntimeError(
+                "Nenhuma pasta de traducoes pt-BR encontrada automaticamente. "
+                "Informe o caminho com --learn-from CAMINHO."
+            )
+        memory_path = metadata / "translation_memory.json"
+        memory = read_json(memory_path, {})
+        learned = learn_from_ptbr(
+            repo,
+            ptbr_dir,
+            all_files,
+            existing_glossary=glossary_map,
+            existing_memory=memory,
+            min_kept_count=min_count,
+            max_terms=max_terms,
+        )
+        learned_terms_added = 0
+        for term, target in learned["learned_glossary"].items():
+            if term not in glossary_map:
+                glossary_map[term] = target
+                learned_terms_added += 1
+        learned_mem_added = 0
+        for src_seg, pt_seg in learned["learned_memory"].items():
+            if src_seg not in memory:
+                memory[src_seg] = pt_seg
+                learned_mem_added += 1
+        if learned_mem_added:
+            write_json(memory_path, memory)
+        learned_summary = {
+            "source_dir": learned["source_dir"],
+            "paired_files": learned["paired_files"],
+            "learned_terms": learned_terms_added,
+            "learned_memory": learned_mem_added,
+            "pronoun_preference": learned["pronoun_preference"],
+        }
+        state["learned_style"] = learned_summary
+        write_json(metadata / "state.json", state)
+
     write_json(path, glossary_map)
 
-    state = load_state(metadata)
     current_hash = glossary_hash(glossary_map)
     if approve:
         state["glossary_approved_hash"] = current_hash
@@ -410,6 +460,14 @@ def glossary(
     status_label = "aprovado" if approved else "pendente de aprovacao"
     if extract:
         print(f"{added_count} novo(s) termo(s) extraido(s).")
+    if learned_summary is not None:
+        print(
+            f"Aprendizado pt-BR ({learned_summary['source_dir']}): "
+            f"{learned_summary['paired_files']} arquivo(s) pareado(s), "
+            f"{learned_summary['learned_terms']} termo(s) novo(s), "
+            f"{learned_summary['learned_memory']} trecho(s) na memoria, "
+            f"estilo='{learned_summary['pronoun_preference']}'."
+        )
     print(f"Glossario ({len(glossary_map)} termos, {status_label}):")
     for source, target in glossary_map.items():
         print(f"- {source} -> {target}")
@@ -1245,6 +1303,73 @@ def triage_project(repo: Path) -> dict:
     return report
 
 
+def export_project(
+    repo: Path,
+    dest: Path,
+    *,
+    files: list[str] | None = None,
+    include_pending: bool = False,
+    dry_run: bool = False,
+) -> dict:
+    repo, metadata = project_root(repo)
+    _require_initialized(metadata)
+    config = load_config(repo, metadata)
+    output_root = resolve_target_dir(repo, metadata, config)
+    state = load_state(metadata)
+
+    dest_root = dest.resolve() if dest.is_absolute() else (repo / dest).resolve()
+    if dest_root == repo:
+        raise RuntimeError(
+            "Destino de exportacao nao pode ser a raiz do repositorio original. "
+            "Informe uma subpasta de localizacao (ex.: i18n/pt-BR) ou pasta separada."
+        )
+
+    candidates = (
+        [_normalize_relpath(repo, item) for item in files]
+        if files
+        else sorted(state.get("processed", {}).keys())
+    )
+    pending = state.get("pending", [])
+    exported: list[str] = []
+    skipped: list[tuple[str, str]] = []
+
+    for relative in candidates:
+        translated_path = output_root / relative
+        source_path = repo / relative
+        if not translated_path.exists():
+            skipped.append((relative, "saida traduzida ausente"))
+            continue
+        if not source_path.exists():
+            skipped.append((relative, "arquivo de origem ausente"))
+            continue
+
+        source = _read_text_exact(source_path)
+        translated = _read_text_exact(translated_path)
+        val_errors = validate_document(source_path.suffix, source, translated)
+        if val_errors:
+            skipped.append((relative, f"falha de validacao: {val_errors[0]}"))
+            continue
+
+        file_items = [item for item in pending if item.get("file") == relative]
+        unapproved = [item for item in file_items if item.get("status") != "approved"]
+        if unapproved and not include_pending:
+            skipped.append((relative, f"{len(unapproved)} trecho(s) ainda nao aprovado(s)"))
+            continue
+
+        target_dest = dest_root / relative
+        if not dry_run:
+            _write_text_exact(target_dest, translated)
+        exported.append(relative)
+
+    prefix = "[DRY-RUN] " if dry_run else ""
+    print(f"{prefix}{len(exported)} arquivo(s) exportado(s) para {dest_root}, {len(skipped)} ignorado(s).")
+    for rel in exported:
+        print(f"  OK {rel}")
+    for rel, reason in skipped:
+        print(f"  PULADO {rel}: {reason}")
+    return {"dest": str(dest_root), "exported": exported, "skipped": skipped}
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="localizador",
@@ -1262,6 +1387,8 @@ def build_parser() -> argparse.ArgumentParser:
     glossary_parser = sub.add_parser("glossary")
     glossary_parser.add_argument("repo", type=Path)
     glossary_parser.add_argument("--extract", action="store_true", help="Extrai termos recorrentes da documentacao.")
+    glossary_parser.add_argument("--learn", action="store_true", help="Aprende termos, memoria e estilo de traducoes pt-BR existentes.")
+    glossary_parser.add_argument("--learn-from", type=Path, default=None, help="Pasta com traducoes pt-BR existentes para aprendizado.")
     glossary_parser.add_argument("--approve", action="store_true", help="Marca o glossario atual como aprovado.")
     glossary_parser.add_argument("--add", dest="add_terms", action="append", help="Adiciona termo no formato ORIGEM=DESTINO.")
     glossary_parser.add_argument("--min-count", type=int, default=2, help="Frequencia minima na extracao.")
@@ -1321,6 +1448,13 @@ def build_parser() -> argparse.ArgumentParser:
     pr_parser.add_argument("--file", dest="files", action="append", help="Inclui apenas os arquivos indicados no PR.")
     pr_parser.add_argument("--output", type=Path, default=None, help="Salva a descricao do PR em arquivo Markdown.")
 
+    export_parser = sub.add_parser("export")
+    export_parser.add_argument("repo", type=Path)
+    export_parser.add_argument("--dest", type=Path, required=True, help="Pasta destino (ex.: i18n/pt-BR).")
+    export_parser.add_argument("--file", dest="files", action="append", help="Exporta apenas os arquivos indicados.")
+    export_parser.add_argument("--include-pending", action="store_true", help="Permite exportar arquivos com trechos ainda pendentes.")
+    export_parser.add_argument("--dry-run", action="store_true", help="Simula a exportacao sem gravar arquivos.")
+
     status_parser = sub.add_parser("status")
     status_parser.add_argument("repo", type=Path)
     return parser
@@ -1342,6 +1476,8 @@ def main(argv: list[str] | None = None) -> int:
                 add_terms=args.add_terms,
                 min_count=args.min_count,
                 max_terms=args.max_terms,
+                learn=args.learn,
+                learn_from=args.learn_from,
             )
         elif args.command == "translate":
             translate_project(
@@ -1386,6 +1522,14 @@ def main(argv: list[str] | None = None) -> int:
             run_build(args.repo, command=args.build_command)
         elif args.command == "pr":
             pr_project(args.repo, files=args.files, output=args.output)
+        elif args.command == "export":
+            export_project(
+                args.repo,
+                args.dest,
+                files=args.files,
+                include_pending=args.include_pending,
+                dry_run=args.dry_run,
+            )
         elif args.command == "status":
             status_project(args.repo)
         return 0
