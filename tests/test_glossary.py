@@ -78,23 +78,6 @@ class GlossaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
             (repo / "docs").mkdir()
-            (repo / "docs" / "a.md").write_text(
-                "Open a pull request. Review the pull request.\n",
-                encoding="utf-8",
-            )
-            candidates = extract_glossary_candidates(
-                repo,
-                ["docs/a.md"],
-                existing={"pull request": "pull request"},
-                min_count=2,
-            )
-            self.assertNotIn("pull", candidates)
-            self.assertNotIn("request", candidates)
-
-    def test_extract_glossary_masks_existing_multiword_terms(self):
-        with tempfile.TemporaryDirectory() as directory:
-            repo = Path(directory)
-            (repo / "docs").mkdir()
             (repo / "docs" / "pr.md").write_text(
                 "Open a pull request and review the pull request.\n",
                 encoding="utf-8",
